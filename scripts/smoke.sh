@@ -74,7 +74,38 @@ chk "unknown command displays full help" "$([ "$unknown_output" = "$help_output"
 
 C="curl -s -b $J -c $J"
 
-chk "version: shows the Go version and the platform" "$("$BIN" version | grep -cE '^nestnas .+ \(go[0-9.]+.*, [a-z0-9]+/[a-z0-9]+\)$')" 1
+# version output
+version_output=$("$BIN" version 2>&1)
+short_version_output=$("$BIN" -v 2>&1)
+long_version_output=$("$BIN" --version 2>&1)
+
+# bash variable for version pattern
+VERSION_PATTERN='^nestnas .+ \(go[0-9.]+.*, [a-z0-9]+/[a-z0-9]+\)$'
+
+# check flag version prints the expected format
+chk "version: shows the Go version and the platform" "$("$BIN" version | grep -cE "$VERSION_PATTERN")" 1
+
+# check flag -v prints the same output as flag version
+chk "version: -v flag matches version flag output" "$short_version_output" "$version_output"
+# check flag --version prints the same output as flag version
+chk "version: --version flag matches version flag output" "$long_version_output" "$version_output"
+
+# check version commands exit successfully
+#version
+"$BIN" version >/dev/null 2>&1
+version_status=$?
+chk "version: version command exits with status code 0" "$version_status" 0
+
+#short_version = -v
+"$BIN" -v >/dev/null 2>&1
+short_version=$?
+chk "version: -v command exits with status code 0" "$short_version" 0
+
+#long_version = --version
+"$BIN" --version >/dev/null 2>&1
+long_version=$?
+chk "version: --version command exits with status code 0" "$long_version" 0
+
 chk "status needs setup" "$(curl -s $B/api/status | grep -o '"setup_needed":true')" '"setup_needed":true'
 chk "setup folder picker works locally" "$(curl -s "$B/api/setup/browse?path=$T" | grep -c '"writable":true')" 1
 chk "folder picker rejects foreign Host header" "$(code -H 'Host: evil.example.com' "$B/api/setup/browse")" 421
@@ -115,6 +146,35 @@ chk "connected devices: admin" "$(code -b $J $B/api/devices)" 200
 chk "bob not admin" "$(code -b $BJ $B/api/users)" 403
 chk "bad login" "$(code -X POST -d '{"username":"bob","password":"nope"}' $B/api/login)" 401
 mkdir -p "$T/store/users/admin/site"; echo '<h1>hi</h1>' > "$T/store/users/admin/site/index.html"
+
+# --- duplicate finder and reversible trash (also runs on encrypted storage) ---
+chk "duplicates: login required" "$(code "$B/api/duplicates")" 401
+chk "duplicates: foreign origin refused" "$(code -b "$J" -H 'Origin: http://evil.com' -d '{}' "$B/api/duplicates")" 403
+for name in dup-one.txt dup-two.txt; do
+  chk "duplicates: upload $name" "$(code -b "$J" -X PUT --data-binary "@$T/f.txt" "$B/api/upload?path=/&name=$name")" 200
+done
+chk "duplicates: start scan" "$(code -b "$J" -d '{}' "$B/api/duplicates")" 200
+DUP_ID=""
+for i in $(seq 1 50); do
+  DUP_ID=$($C "$B/api/duplicates" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"] if d["phase"]=="ready" and any({f["path"] for f in g["files"]}=={"/dup-one.txt","/dup-two.txt","/docs/f.txt"} for g in d["groups"]) else "")')
+  [ -n "$DUP_ID" ] && break
+  sleep 0.2
+done
+if [ -n "$DUP_ID" ]; then
+  ok "duplicates: groups identical content"
+  chk "duplicates: another account cannot use scan" "$(code -b "$BJ" -d '{"id":"'"$DUP_ID"'","path":"/dup-one.txt"}' "$B/api/duplicates/trash")" 409
+  chk "duplicates: moves selected copy" "$(code -b "$J" -d '{"id":"'"$DUP_ID"'","path":"/dup-one.txt"}' "$B/api/duplicates/trash")" 200
+  chk "duplicates: another copy is intact" "$($C "$B/api/download?path=/dup-two.txt")" hello
+  DUP_TRASH=$($C "$B/api/trash" | python3 -c 'import json,sys; print(next((i["id"] for i in json.load(sys.stdin)["items"] if i["orig"]=="/dup-one.txt"),""))')
+  chk "duplicates: undo through Trash" "$(code -b "$J" -d '{"id":"'"$DUP_TRASH"'"}' "$B/api/trash/restore")" 200
+  chk "duplicates: content after restore" "$($C "$B/api/download?path=/dup-one.txt")" hello
+else
+  bad "duplicates: groups identical content" "no matching completed scan"
+fi
+for name in dup-one.txt dup-two.txt; do
+  $C -d '{"path":"/'"$name"'"}' "$B/api/delete" >/dev/null
+done
+$C -d '{}' "$B/api/trash/empty" >/dev/null
 
 # --- a new password signs other sessions out ---
 $C -X POST -d '{"name":"eve","password":"evepass123","quota_gb":1}' $B/api/users/add >/dev/null
